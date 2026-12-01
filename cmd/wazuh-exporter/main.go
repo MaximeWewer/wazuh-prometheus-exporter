@@ -196,6 +196,18 @@ func newAPIChain(ctx context.Context, cfg *config.Config, self *monitoring.Metri
 			"/cluster/configuration/validation": validationTTL,
 			"/manager/configuration/validation": validationTTL,
 		}),
+		// Per-node statistics (/cluster/<node>/... or /manager/...) are relayed by the
+		// master API to each node and cost ~10 s each on a busy cluster, while they
+		// change slowly: averages, daily totals, log counters and node info.
+		cache.WithPathSuffixTTL(map[string]time.Duration{
+			"/stats/weekly": time.Hour,
+			"/stats/hourly": 30 * time.Minute,
+			"/info":         30 * time.Minute,
+			"/stats":        15 * time.Minute,
+			"/logs/summary": 15 * time.Minute,
+			// Ends with /stats too: kept at the default TTL (live daemon counters).
+			"/daemons/stats": cfg.CacheTTL,
+		}),
 	)
 	self.RegisterCircuitBreakerState(func() float64 { return float64(breaker.State()) })
 	return []exporter.Collector{

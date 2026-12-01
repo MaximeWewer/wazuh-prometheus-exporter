@@ -395,3 +395,27 @@ func TestCache_PathTTL(t *testing.T) {
 		t.Fatal("a non-positive path TTL must be ignored")
 	}
 }
+
+// TestCache_PathSuffixTTL: per-node paths embedding the node name get the TTL of
+// their suffix, the longest suffix wins, and an exact path TTL beats a suffix.
+func TestCache_PathSuffixTTL(t *testing.T) {
+	c := New(&fakeClient{}, time.Minute,
+		WithPathTTL(map[string]time.Duration{"/cluster/n1/stats/weekly": 2 * time.Hour}),
+		WithPathSuffixTTL(map[string]time.Duration{
+			"/stats/weekly": time.Hour, "/stats": 15 * time.Minute, "/daemons/stats": time.Minute,
+			"/bad": -1, "": time.Hour,
+		}))
+	cases := map[string]time.Duration{
+		"/cluster/worker-0/stats/weekly":  time.Hour,        // longest suffix
+		"/cluster/worker-0/stats":         15 * time.Minute, // shorter suffix
+		"/manager/stats":                  15 * time.Minute,
+		"/cluster/n1/stats/weekly":        2 * time.Hour, // exact wins
+		"/cluster/worker-0/daemons/stats": time.Minute,   // no suffix: default
+		"/agents/bad":                     time.Minute,   // non-positive ignored
+	}
+	for path, want := range cases {
+		if got := c.ttlFor(path); got != want {
+			t.Errorf("ttlFor(%q) = %s, want %s", path, got, want)
+		}
+	}
+}

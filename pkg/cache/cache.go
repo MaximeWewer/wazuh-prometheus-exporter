@@ -30,6 +30,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +118,20 @@ func WithPathTTL(ttls map[string]time.Duration) Option {
 	}
 }
 
+// WithPathSuffixTTL overrides the TTL of every path ending with one of the given
+// suffixes, for per-node endpoints whose path embeds the node name (e.g.
+// /cluster/<node>/stats/weekly). An exact WithPathTTL entry wins; otherwise the
+// longest matching suffix applies. Non-positive durations are ignored.
+func WithPathSuffixTTL(ttls map[string]time.Duration) Option {
+	return func(c *Cache) {
+		for suffix, d := range ttls {
+			if d > 0 && suffix != "" {
+				c.suffixTTL[suffix] = d
+			}
+		}
+	}
+}
+
 // WithMaxBackoff caps the per-path failure backoff (see Get). Non-positive values
 // are ignored (the default is kept).
 func WithMaxBackoff(d time.Duration) Option {
@@ -143,6 +158,7 @@ type Cache struct {
 	next         api.APIClient
 	ttl          time.Duration
 	pathTTL      map[string]time.Duration
+	suffixTTL    map[string]time.Duration
 	maxBackoff   time.Duration
 	maxStale     time.Duration
 	fetchTimeout time.Duration
@@ -175,6 +191,7 @@ func New(next api.APIClient, ttl time.Duration, opts ...Option) *Cache {
 		next:         next,
 		ttl:          ttl,
 		pathTTL:      make(map[string]time.Duration),
+		suffixTTL:    make(map[string]time.Duration),
 		maxBackoff:   defaultMaxBackoff,
 		fetchTimeout: defaultFetchTimeout,
 		baseCtx:      context.Background(),
@@ -312,12 +329,19 @@ func (c *Cache) runRefresh(path string, r *refresh) {
 	}
 }
 
-// ttlFor returns the TTL of path (WithPathTTL override, else the default TTL).
+// ttlFor returns the TTL of path: WithPathTTL exact override, else the longest
+// WithPathSuffixTTL suffix, else the default TTL.
 func (c *Cache) ttlFor(path string) time.Duration {
 	if d, ok := c.pathTTL[path]; ok {
 		return d
 	}
-	return c.ttl
+	best, bestLen := c.ttl, 0
+	for suffix, d := range c.suffixTTL {
+		if len(suffix) > bestLen && strings.HasSuffix(path, suffix) {
+			best, bestLen = d, len(suffix)
+		}
+	}
+	return best
 }
 
 // backoff returns the hold after the n-th consecutive failure of path: the
