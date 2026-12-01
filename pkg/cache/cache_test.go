@@ -210,17 +210,28 @@ func TestCache_ExpiredRefetches(t *testing.T) {
 	}
 }
 
+// TestCache_ErrorNotCached: an error is never stored as data. The retry is held
+// by the failure backoff (TestCache_FailureBackoff) instead of firing on every
+// call, then the backend is asked again once the backoff is over.
 func TestCache_ErrorNotCached(t *testing.T) {
+	now := time.Unix(1000, 0)
 	fake := &fakeClient{err: errors.New("boom")}
-	c := New(fake, time.Minute)
+	c := New(fake, time.Minute, WithClock(func() time.Time { return now }))
 
 	for i := 0; i < 2; i++ {
 		if _, err := c.Get(context.Background(), "/p"); err == nil {
 			t.Fatalf("get #%d: expected error", i)
 		}
 	}
+	if got := atomic.LoadInt64(&fake.calls); got != 1 {
+		t.Errorf("backend calls = %d, want 1 (retry held by the backoff)", got)
+	}
+	now = now.Add(time.Minute)
+	if _, err := c.Get(context.Background(), "/p"); err == nil {
+		t.Fatal("get after backoff: expected error")
+	}
 	if got := atomic.LoadInt64(&fake.calls); got != 2 {
-		t.Errorf("backend calls = %d, want 2 (errors must not be cached)", got)
+		t.Errorf("backend calls = %d, want 2 (retried after the backoff)", got)
 	}
 }
 
@@ -277,4 +288,110 @@ func TestCache_ConcurrentRaceClean(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestCache_FailureBackoff: a path whose fetch keeps failing (e.g. a Wazuh API
+// request timeout) is not re-fetched on every scrape. After a failure it is held
+// for a backoff that doubles per consecutive failure (capped), during which Get
+// fails fast without a backend call; a success clears the backoff.
+func TestCache_FailureBackoff(t *testing.T) {
+	now := time.Unix(1000, 0)
+	fake := &fakeClient{err: errors.New("500 Timeout executing API request")}
+	c := New(fake, time.Minute, WithClock(func() time.Time { return now }), WithMaxBackoff(3*time.Minute))
+	ctx := context.Background()
+
+	if _, err := c.Get(ctx, "/cluster/configuration/validation"); err == nil {
+		t.Fatal("first Get: expected the backend error")
+	}
+	// Within the 1-minute backoff: no new backend call, immediate error.
+	for i := 0; i < 5; i++ {
+		now = now.Add(5 * time.Second)
+		if _, err := c.Get(ctx, "/cluster/configuration/validation"); err == nil {
+			t.Fatal("Get in backoff: expected an error")
+		}
+	}
+	if got := atomic.LoadInt64(&fake.calls); got != 1 {
+		t.Fatalf("backend calls during backoff = %d, want 1", got)
+	}
+	// Backoff over: one retry, still failing -> backoff doubles (2 minutes).
+	now = now.Add(time.Minute)
+	_, _ = c.Get(ctx, "/cluster/configuration/validation")
+	if got := atomic.LoadInt64(&fake.calls); got != 2 {
+		t.Fatalf("backend calls after first backoff = %d, want 2", got)
+	}
+	now = now.Add(90 * time.Second)
+	_, _ = c.Get(ctx, "/cluster/configuration/validation")
+	if got := atomic.LoadInt64(&fake.calls); got != 2 {
+		t.Fatalf("backend calls inside doubled backoff = %d, want 2", got)
+	}
+	// Another path is not affected by this path's backoff.
+	_, _ = c.Get(ctx, "/agents")
+	if got := atomic.LoadInt64(&fake.calls); got != 3 {
+		t.Fatalf("other path should still hit the backend, calls = %d", got)
+	}
+	// Recovery: after the backoff a success is cached and the backoff cleared.
+	fake.err = nil
+	fake.body = []byte("ok")
+	now = now.Add(time.Minute)
+	b, err := c.Get(ctx, "/cluster/configuration/validation")
+	if err != nil || string(b) != "ok" {
+		t.Fatalf("Get after recovery = %q, %v", b, err)
+	}
+	if _, err := c.Get(ctx, "/cluster/configuration/validation"); err != nil {
+		t.Fatalf("cached Get after recovery: %v", err)
+	}
+	if got := atomic.LoadInt64(&fake.calls); got != 4 {
+		t.Fatalf("backend calls after recovery = %d, want 4", got)
+	}
+}
+
+// TestCache_BackoffServesStale: a failing refresh does not drop a servable stale
+// entry; during the backoff the stale data keeps being served.
+func TestCache_BackoffServesStale(t *testing.T) {
+	now := time.Unix(1000, 0)
+	fake := &ctrlClient{body: []byte("v1")}
+	refreshed := make(chan struct{}, 8)
+	c := New(fake, time.Minute, WithClock(func() time.Time { return now }), WithMaxStale(10*time.Minute))
+	c.onRefresh = func() { refreshed <- struct{}{} }
+	ctx := context.Background()
+	if b, err := c.Get(ctx, "/p"); err != nil || string(b) != "v1" {
+		t.Fatalf("warm Get = %q, %v", b, err)
+	}
+	<-refreshed
+	fake.mu.Lock()
+	fake.err = errors.New("boom")
+	fake.mu.Unlock()
+	now = now.Add(2 * time.Minute) // stale, refresh fails in background
+	if b, _ := c.Get(ctx, "/p"); string(b) != "v1" {
+		t.Fatalf("stale Get = %q, want v1", b)
+	}
+	<-refreshed
+	calls := atomic.LoadInt64(&fake.calls)
+	now = now.Add(10 * time.Second) // in backoff: stale served, no new call
+	if b, err := c.Get(ctx, "/p"); err != nil || string(b) != "v1" {
+		t.Fatalf("Get in backoff = %q, %v", b, err)
+	}
+	if got := atomic.LoadInt64(&fake.calls); got != calls {
+		t.Fatalf("backend called during backoff: %d -> %d", calls, got)
+	}
+}
+
+// TestCache_PathTTL: a per-path TTL keeps a costly endpoint cached longer than
+// the default TTL.
+func TestCache_PathTTL(t *testing.T) {
+	now := time.Unix(1000, 0)
+	fake := &fakeClient{body: []byte("ok")}
+	c := New(fake, time.Minute, WithClock(func() time.Time { return now }),
+		WithPathTTL(map[string]time.Duration{"/slow": 10 * time.Minute, "/bad": -1}))
+	ctx := context.Background()
+	_, _ = c.Get(ctx, "/slow")
+	_, _ = c.Get(ctx, "/fast")
+	now = now.Add(5 * time.Minute)
+	_, _ = c.Get(ctx, "/slow") // still fresh
+	if got := atomic.LoadInt64(&fake.calls); got != 2 {
+		t.Fatalf("calls = %d, want 2 (/slow cached for 10m)", got)
+	}
+	if c.ttlFor("/bad") != time.Minute {
+		t.Fatal("a non-positive path TTL must be ignored")
+	}
 }

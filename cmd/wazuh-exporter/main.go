@@ -40,6 +40,9 @@ import (
 // -ldflags "-X main.Version=...". It defaults to "dev" for local builds.
 var Version = "dev"
 
+// validationTTL is the cache TTL of the configuration validation endpoints.
+const validationTTL = 10 * time.Minute
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -187,6 +190,12 @@ func newAPIChain(ctx context.Context, cfg *config.Config, self *monitoring.Metri
 		cache.WithMaxStale(cfg.CacheMaxStale),
 		cache.WithFetchTimeout(cfg.BackgroundFetchTimeout),
 		cache.WithBaseContext(ctx),
+		// Configuration validation runs a ruleset check on every cluster node: costly
+		// for the Wazuh API and rarely changing, so it is refreshed far less often.
+		cache.WithPathTTL(map[string]time.Duration{
+			"/cluster/configuration/validation": validationTTL,
+			"/manager/configuration/validation": validationTTL,
+		}),
 	)
 	self.RegisterCircuitBreakerState(func() float64 { return float64(breaker.State()) })
 	return []exporter.Collector{

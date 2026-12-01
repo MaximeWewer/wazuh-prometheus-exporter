@@ -29,13 +29,18 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/MaximeWewer/wazuh-prometheus-exporter/pkg/wazuh/api"
 )
 
-const defaultFetchTimeout = 30 * time.Second
+const (
+	defaultFetchTimeout = 30 * time.Second
+	// defaultMaxBackoff caps the per-path failure backoff.
+	defaultMaxBackoff = 15 * time.Minute
+)
 
 type entry struct {
 	data []byte
@@ -99,6 +104,29 @@ func WithFetchTimeout(d time.Duration) Option {
 	}
 }
 
+// WithPathTTL overrides the TTL of specific paths, for endpoints that are costly
+// on the Wazuh side and change rarely (e.g. configuration validation, which runs
+// a ruleset check on every cluster node). Non-positive durations are ignored.
+func WithPathTTL(ttls map[string]time.Duration) Option {
+	return func(c *Cache) {
+		for path, d := range ttls {
+			if d > 0 {
+				c.pathTTL[path] = d
+			}
+		}
+	}
+}
+
+// WithMaxBackoff caps the per-path failure backoff (see Get). Non-positive values
+// are ignored (the default is kept).
+func WithMaxBackoff(d time.Duration) Option {
+	return func(c *Cache) {
+		if d > 0 {
+			c.maxBackoff = d
+		}
+	}
+}
+
 // WithBaseContext sets the lifetime context for background refreshes, so they
 // stop when the process is shutting down rather than outliving it. Defaults to
 // context.Background().
@@ -114,6 +142,8 @@ func WithBaseContext(ctx context.Context) Option {
 type Cache struct {
 	next         api.APIClient
 	ttl          time.Duration
+	pathTTL      map[string]time.Duration
+	maxBackoff   time.Duration
 	maxStale     time.Duration
 	fetchTimeout time.Duration
 	baseCtx      context.Context
@@ -128,6 +158,15 @@ type Cache struct {
 	mu       sync.Mutex
 	entries  map[string]entry
 	inflight map[string]*refresh
+	// Per-path failure backoff. Only successful responses are cached, so without
+	// it a path that keeps failing (e.g. a Wazuh API request timing out) would be
+	// re-fetched on every scrape, adding load to the very API that is too slow:
+	// observed in production with /cluster/configuration/validation saturating
+	// the master API. A failed refresh holds further refreshes of that path for a
+	// backoff that doubles per consecutive failure (ttl, 2*ttl, ... maxBackoff).
+	failUntil map[string]time.Time
+	failCount map[string]int
+	failErr   map[string]error
 }
 
 // New builds a Cache wrapping next with the given TTL.
@@ -135,6 +174,8 @@ func New(next api.APIClient, ttl time.Duration, opts ...Option) *Cache {
 	c := &Cache{
 		next:         next,
 		ttl:          ttl,
+		pathTTL:      make(map[string]time.Duration),
+		maxBackoff:   defaultMaxBackoff,
 		fetchTimeout: defaultFetchTimeout,
 		baseCtx:      context.Background(),
 		clock:        time.Now,
@@ -142,6 +183,9 @@ func New(next api.APIClient, ttl time.Duration, opts ...Option) *Cache {
 		onMiss:       func() {},
 		entries:      make(map[string]entry),
 		inflight:     make(map[string]*refresh),
+		failUntil:    make(map[string]time.Time),
+		failCount:    make(map[string]int),
+		failErr:      make(map[string]error),
 	}
 	for _, o := range opts {
 		o(c)
@@ -159,11 +203,12 @@ func (c *Cache) Get(ctx context.Context, path string) ([]byte, error) {
 	now := c.clock()
 	c.mu.Lock()
 
+	ttl := c.ttlFor(path)
 	e, ok := c.entries[path]
 	// age >= 0 guards against a backward clock step (NTP): a future-stamped entry
 	// must not read as eternally fresh.
 	if ok {
-		if age := now.Sub(e.at); age >= 0 && age < c.ttl {
+		if age := now.Sub(e.at); age >= 0 && age < ttl {
 			data := e.data
 			c.mu.Unlock()
 			c.onHit()
@@ -171,12 +216,28 @@ func (c *Cache) Get(ctx context.Context, path string) ([]byte, error) {
 		}
 	}
 
+	// Path in failure backoff: no new backend call. Serve a servable stale entry,
+	// otherwise fail fast with the last error instead of blocking the scrape.
+	if until, backoff := c.failUntil[path]; backoff && now.Before(until) {
+		if ok {
+			if age := now.Sub(e.at); age >= 0 && age < ttl+c.maxStale {
+				data := e.data
+				c.mu.Unlock()
+				c.onHit()
+				return data, nil
+			}
+		}
+		err := c.failErr[path]
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%s: backing off until %s after failure: %w", path, until.Format(time.RFC3339), err)
+	}
+
 	// Not fresh: ensure a single background refresh is running for this path.
 	r := c.startRefreshLocked(path)
 
 	// Serve a still-recent stale entry immediately while the refresh runs behind it.
 	if ok {
-		if age := now.Sub(e.at); age >= 0 && age < c.ttl+c.maxStale {
+		if age := now.Sub(e.at); age >= 0 && age < ttl+c.maxStale {
 			data := e.data
 			c.mu.Unlock()
 			c.onHit()
@@ -221,13 +282,23 @@ func (c *Cache) runRefresh(path string, r *refresh) {
 	c.mu.Lock()
 	if err == nil {
 		c.entries[path] = entry{data: body, at: now}
+		delete(c.failUntil, path)
+		delete(c.failCount, path)
+		delete(c.failErr, path)
+	} else if c.baseCtx.Err() == nil {
+		// Shutdown is not a backend failure; anything else (API error, fetch
+		// timeout) backs this path off.
+		n := c.failCount[path] + 1
+		c.failCount[path] = n
+		c.failErr[path] = err
+		c.failUntil[path] = now.Add(c.backoff(path, n))
 	}
 	// Opportunistically drop entries that have aged past the servable window, so
 	// paths that stop being queried (e.g. a removed/renamed cluster node) don't
 	// linger forever. Only sweep entries older than ttl+maxStale relative to this
 	// refresh, so a concurrently-written fresh entry is never evicted.
 	for k, ent := range c.entries {
-		if now.Sub(ent.at) >= c.ttl+c.maxStale {
+		if now.Sub(ent.at) >= c.ttlFor(k)+c.maxStale {
 			delete(c.entries, k)
 		}
 	}
@@ -239,4 +310,28 @@ func (c *Cache) runRefresh(path string, r *refresh) {
 	if c.onRefresh != nil {
 		c.onRefresh()
 	}
+}
+
+// ttlFor returns the TTL of path (WithPathTTL override, else the default TTL).
+func (c *Cache) ttlFor(path string) time.Duration {
+	if d, ok := c.pathTTL[path]; ok {
+		return d
+	}
+	return c.ttl
+}
+
+// backoff returns the hold after the n-th consecutive failure of path: the
+// path's TTL doubled per failure, capped at maxBackoff.
+func (c *Cache) backoff(path string, n int) time.Duration {
+	d := c.ttlFor(path)
+	if d <= 0 {
+		d = time.Second
+	}
+	for i := 1; i < n && d < c.maxBackoff; i++ {
+		d *= 2
+	}
+	if d > c.maxBackoff {
+		d = c.maxBackoff
+	}
+	return d
 }
